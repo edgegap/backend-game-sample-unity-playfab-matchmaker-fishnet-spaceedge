@@ -58,10 +58,38 @@ Open `SpaceEdge_project` in Unity, then **Tools → Edgegap Server Hosting**:
 2. **Build server**. The output goes to `Builds/EdgegapServer/`.
 3. **Containerize with Docker**: **Image Name** `playfab-fishnet`, **Image Tag** empty (the plugin uses the current UTC time), default Dockerfile.
 4. Optional local check: **Optional Docker Run Parameters** `-p 7770:7770/udp`, then **Deploy local container**. Docker Desktop shows the server starting FishNet on 7770. **Terminate** when done.
-5. **Upload to Edgegap**: **Application Name** `playfab-fishnet`, then **Upload image and Create app version**. The plugin pushes the image and opens the dashboard's version form with the image and tag filled in. On it:
-   - Port: replace the form's default port with name **`gameport`**, port **7770**, protocol **UDP**.
-   - Registry credentials: if the form asks for them, use the username and token from the dashboard's **Container Registry** page.
-   - 0.5 vCPU / 1 GB is plenty for this sample. Keep the version name the plugin proposes (the image tag, a UTC timestamp such as `20261029-1800`) and save. The Azure Functions need this name (section 3).
+5. **Register on Edgegap**: the image from step 3 is pushed and registered with the API, see **Set up with the API** below. (The plugin's **Upload image and Create app version** button and the dashboard form do the same by hand.)
+
+### Set up with the API
+
+`scripts/edgegap-setup.mjs` (Node 18+) creates the registry, short-lived push credentials (deleted when it ends), the app, and a version with port **`gameport` 7770 UDP**, 0.5 vCPU / 1 GB. Run it with the image from step 3 (`docker images` shows its name):
+
+```bash
+export EDGEGAP_API_TOKEN="token <your API token>"     # dashboard: User Settings > Tokens
+node scripts/edgegap-setup.mjs --image <image from step 3> --app playfab-fishnet
+```
+```powershell
+$env:EDGEGAP_API_TOKEN = "token <your API token>"
+node scripts/edgegap-setup.mjs --image <image from step 3> --app playfab-fishnet
+```
+
+The version name is the UTC time (`--tag` to choose another) and is printed at the end with the `EDGEGAP_APP_NAME` / `EDGEGAP_APP_VERSION` values the Azure Functions need (section 3). The script is idempotent: run it again after each build.
+
+The same with raw calls:
+```bash
+H='authorization: token <your API token>'
+curl -X POST https://api.edgegap.com/v3/container-registry -H "$H"      # registry host + project
+curl -X POST https://api.edgegap.com/v3/container-registry/short-lived-credentials -H "$H" \
+  -H 'content-type: application/json' -d '{"label":"setup"}'              # username + secret + id
+echo "<secret>" | docker login registry.edgegap.com --username "<username>" --password-stdin
+docker tag <image> registry.edgegap.com/<project>/playfab-fishnet:<tag> && docker push registry.edgegap.com/<project>/playfab-fishnet:<tag>
+curl -X DELETE https://api.edgegap.com/v3/container-registry/short-lived-credentials/<id> -H "$H"
+curl -X POST https://api.edgegap.com/v1/app -H "$H" -H 'content-type: application/json' -d '{"name":"playfab-fishnet","is_active":true}'
+curl -X POST https://api.edgegap.com/v1/app/playfab-fishnet/version -H "$H" -H 'content-type: application/json' -d '{
+  "name":"<tag>","is_active":true,"docker_repository":"registry.edgegap.com","docker_image":"<project>/playfab-fishnet","docker_tag":"<tag>",
+  "req_cpu":512,"req_memory":1024,"req_video":0,"max_duration":60,
+  "ports":[{"port":7770,"protocol":"UDP","to_check":true,"tls_upgrade":false,"name":"gameport"}]}'
+```
 
 Without the Editor (CI, scripted tests), the same build runs from the command line:
 ```bash
@@ -146,7 +174,7 @@ To test against the local container from section 1 without PlayFab, skip matchma
 | `PlayerCreationDisabled` at login | Untick *Disable player creation using Client/LoginWithCustomId* (section 2). |
 | Matched, but "No server address received" | Look at the Function App logs (Application Insights > Logs, or the Monitor tab of each function). Check that the rule exists and that its event type is exactly `playfab.matchmaking.match_found`. |
 | `Edgegap POST /v2/deployments failed (401)` | `EDGEGAP_API_TOKEN` is wrong, or still has the `token ` prefix. |
-| Deployment error, image pull | The app version has no private registry credentials. |
+| Deployment error, image pull | Run `scripts/edgegap-setup.mjs` again so the image is pushed and the version points at its tag. |
 | Webhook writes nothing | `EDGEGAP_READY_WEBHOOK_URL` must contain the `code=` key of `EdgegapDeploymentReady`. Edgegap does not retry webhooks. |
 | Both clients log in as the same player | Run them with different `-playfabCustomId` values. |
 | Server log `Client N rejected: not a player of this match` | The client sent no token or another match's token. Check that both functions run the same code and the same `PLAYFAB_SECRET_KEY`. |
